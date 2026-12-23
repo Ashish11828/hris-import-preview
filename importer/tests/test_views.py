@@ -59,7 +59,7 @@ class ImportPreviewViewTests(SimpleTestCase):
         upload = SimpleUploadedFile("huge.csv", b"a" * 2048, content_type="text/csv")
         response = self.client.post(reverse("importer:preview"), {"csv_file": upload})
         self.assertEqual(response.status_code, 400)
-        self.assertContains(response, "size limit", status_code=400)
+        self.assertContains(response, "1,024 bytes", status_code=400)
 
     @override_settings(FILE_UPLOAD_MAX_MEMORY_SIZE=100)
     def test_post_temporary_uploaded_file_spilled_to_disk(self) -> None:
@@ -75,3 +75,21 @@ class ImportPreviewViewTests(SimpleTestCase):
         self.assertEqual(response.context["result"].total_source_rows, 25)
         self.assertContains(response, "spilled_sample.csv")
         self.assertContains(response, "Avery Morgan")
+
+    def test_post_escapes_html_in_csv_values_and_filename(self) -> None:
+        csv_bytes = (
+            b"employee_id,employee_name,email,manager_id,manager_email,department\n"
+            b"E1,<script>alert(1)</script>,e1@example.com,,,<b>Exec</b>\n"
+        )
+        upload = SimpleUploadedFile(
+            "<img src=x>.csv", csv_bytes, content_type="text/csv"
+        )
+        response = self.client.post(reverse("importer:preview"), {"csv_file": upload})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "<script>alert(1)</script>")
+        self.assertContains(response, "&lt;script&gt;alert(1)&lt;/script&gt;")
+        self.assertNotContains(response, "<img src=x>")
+
+    def test_disallowed_http_method_returns_405(self) -> None:
+        response = self.client.put(reverse("importer:preview"))
+        self.assertEqual(response.status_code, 405)

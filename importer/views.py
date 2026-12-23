@@ -31,9 +31,8 @@ def import_preview(request: HttpRequest) -> HttpResponse:
 
     max_size = getattr(settings, "MAX_UPLOAD_SIZE_BYTES", 25 * 1024 * 1024)
     if uploaded_file.size is not None and uploaded_file.size > max_size:
-        max_mb = max_size // (1024 * 1024)
         context["upload_error"] = (
-            f"The uploaded file exceeds the {max_mb} MB size limit."
+            f"The uploaded file exceeds the {_format_size_limit(max_size)} size limit."
         )
         return render(request, "importer/preview.html", context, status=400)
 
@@ -43,6 +42,20 @@ def import_preview(request: HttpRequest) -> HttpResponse:
     except CSVFormatError as exc:
         context["upload_error"] = str(exc)
         return render(request, "importer/preview.html", context, status=400)
+    except OSError:
+        context["upload_error"] = (
+            "The uploaded file could not be read. Please try uploading it again."
+        )
+        return render(request, "importer/preview.html", context, status=400)
 
     context["result"] = result
     return render(request, "importer/preview.html", context)
+
+
+def _format_size_limit(size_bytes: int) -> str:
+    megabyte = 1024 * 1024
+    if size_bytes >= megabyte:
+        if size_bytes % megabyte == 0:
+            return f"{size_bytes // megabyte} MB"
+        return f"{size_bytes / megabyte:.1f} MB"
+    return f"{size_bytes:,} bytes"

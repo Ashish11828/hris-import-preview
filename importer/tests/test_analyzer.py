@@ -318,6 +318,142 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(len(result.cycles), 1)
         self.assertEqual(len(result.cyclic_employees), cycle_size)
         self.assertTrue(all(e.employee_id.startswith("CYC-") for e in result.cyclic_employees))
+        self._assert_invariants(result)
+
+    def test_crlf_bom_escaped_quotes_and_multiline_quoted_values(self) -> None:
+        raw_bytes = (
+            b"\xef\xbb\xbf"
+            b"employee_id,employee_name,email,manager_id,manager_email,department\r\n"
+            b'E1,"Line 1\r\nLine 2",e1@example.com,,,Exec\r\n'
+            b'E2,"O""Brien, Pat",e2@example.com,E1,,Eng\r\n'
+            b"E3,Broken Ref,e3@example.com,MISSING,,Eng"
+        )
+        result = analyze_csv(io.BytesIO(raw_bytes))
+
+        self._assert_invariants(result)
+        self.assertEqual(result.total_source_rows, 3)
+        emp_by_id = {e.employee_id: e for e in result.accepted_employees}
+        self.assertEqual(emp_by_id["E1"].row_number, 2)
+        self.assertEqual(emp_by_id["E1"].employee_name, "Line 1\r\nLine 2")
+        # Physical line 4 because E1's quoted name spanned lines 2 and 3.
+        self.assertEqual(emp_by_id["E2"].row_number, 4)
+        self.assertEqual(emp_by_id["E2"].employee_name, 'O"Brien, Pat')
+        self.assertEqual(emp_by_id["E2"].manager_id, "E1")
+        self.assertEqual(len(result.errors), 1)
+        self.assertEqual(result.errors[0].row_number, 5)
+
+    def test_bom_edge_cases_and_unclosed_quote_at_eof(self) -> None:
+        # BOM-only file
+        with self.assertRaises(CSVFormatError):
+            analyze_csv(io.BytesIO(b"\xef\xbb\xbf"))
+
+        # BOM + blank lines only
+        with self.assertRaises(CSVFormatError):
+            analyze_csv(io.BytesIO(b"\xef\xbb\xbf\r\n\r\n"))
+
+        # Whitespace-only file
+        with self.assertRaises(CSVFormatError):
+            analyze_csv(io.BytesIO(b"   \n"))
+
+        # Unclosed quote at EOF
+        with self.assertRaises(CSVFormatError):
+            analyze_csv(
+                io.StringIO(
+                    'employee_id,employee_name,email,manager_id,manager_email,department\n'
+                    'E1,"Unclosed quote,e1@example.com,,,Eng\n'
+                )
+            )
+
+        # BOM immediately preceding a quoted header on TextIO
+        text_with_bom_and_quoted_header = (
+            '\ufeff"employee_id",employee_name,email,manager_id,manager_email,department\n'
+            "E1,Alice,alice@example.com,,,Exec\n"
+        )
+        result = analyze_csv(io.StringIO(text_with_bom_and_quoted_header))
+        self._assert_invariants(result)
+        self.assertEqual([e.employee_id for e in result.roots], ["E1"])
+
+    def test_cycle_detection_is_independent_of_row_order(self) -> None:
+        """Whether tails appear before or after cycle rows, results must be identical."""
+        header = "employee_id,employee_name,email,manager_id,manager_email,department\n"
+        cycle_rows = (
+            "C1,Cycle 1,c1@example.com,C2,,Research\n"
+            "C2,Cycle 2,c2@example.com,C3,,Research\n"
+            "C3,Cycle 3,c3@example.com,C1,,Research\n"
+        )
+        tail_rows = (
+            "T1,Tail 1,t1@example.com,C1,,Research\n"
+            "T2,Tail 2,t2@example.com,C1,,Research\n"
+            "T3,Tail 3,t3@example.com,T2,,Research\n"
+        )
+
+        res_tails_first = analyze_csv(io.StringIO(header + tail_rows + cycle_rows))
+        res_cycle_first = analyze_csv(io.StringIO(header + cycle_rows + tail_rows))
+
+        for res in (res_tails_first, res_cycle_first):
+            self._assert_invariants(res)
+            self.assertEqual(
+                [[m.employee_id for m in c.members] for c in res.cycles],
+                [["C1", "C2", "C3"]],
+            )
+            self.assertEqual(
+                {e.employee_id for e in res.cyclic_employees},
+                {"C1", "C2", "C3"},
+            )
+            counts = {m.employee.employee_id: m.direct_report_count for m in res.managers}
+            # C1 receives reports from C3, T1, and T2 (3 direct reports total).
+            self.assertEqual(counts, {"C1": 3, "C2": 1, "C3": 1, "T2": 1})
+
+    def test_boundary_org_shapes_and_overlapping_duplicate_invariants(self) -> None:
+        header = "employee_id,employee_name,email,manager_id,manager_email,department\n"
+
+        # 1. Multiple roots (one with reports, one solo) + blank optional fields
+        multi_root = analyze_csv(
+            io.StringIO(
+                header
+                + "R1,,r1@example.com,,,\n"
+                + "R2,Co-CEO,r2@example.com,,,Exec\n"
+                + "E1,Report,e1@example.com,R1,,\n"
+            )
+        )
+        self._assert_invariants(multi_root)
+        self.assertEqual([e.employee_id for e in multi_root.roots], ["R1", "R2"])
+        self.assertEqual(
+            [(m.employee.employee_id, m.direct_report_count) for m in multi_root.managers],
+            [("R1", 1)],
+        )
+
+        # 2. Overlapping duplicate ID and duplicate email on the same row counts as 1 rejected row
+        overlap = analyze_csv(
+            io.StringIO(
+                header
+                + "E1,One,dup@example.com,,,Eng\n"
+                + "E1,Two,DUP@example.com,,,Eng\n"
+                + "E2,Three,e2@example.com,E1,dup@example.com,Eng\n"
+            )
+        )
+        self._assert_invariants(overlap)
+        self.assertEqual(overlap.rejected_row_count, 2)
+        self.assertEqual([e.employee_id for e in overlap.accepted_employees], ["E2"])
+        self.assertEqual(len(overlap.errors), 5)  # 2 errors each for rows 2 & 3 + 1 manager error on row 4
+
+    def _assert_invariants(self, result) -> None:
+        """Verify structural invariants that must hold for every valid preview."""
+        self.assertEqual(
+            len(result.accepted_employees) + result.rejected_row_count,
+            result.total_source_rows,
+        )
+        manager_error_count = sum(
+            1 for emp in result.accepted_employees if emp.has_manager_error
+        )
+        self.assertEqual(
+            len(result.roots) + manager_error_count + result.reporting_relationship_count,
+            len(result.accepted_employees),
+        )
+        self.assertEqual(
+            sum(m.direct_report_count for m in result.managers),
+            result.reporting_relationship_count,
+        )
 
 
 if __name__ == "__main__":
